@@ -4,6 +4,7 @@ from torch.utils.data import ConcatDataset
 import argparse
 import random
 import logging
+import json
 import math
 import os
 os.environ["ALBUMENTATIONS_DISABLE_VERSION_CHECK"] = "1"
@@ -160,13 +161,13 @@ def save_combined_frames(batch_output, validation_images, validation_control_ima
     else:
         print("Failed to create image grid")
 
-def load_images_from_folder(folder):#从指定文件夹中加载所有 PNG 图像，并按照文件名中的数字序号进行排序
+def load_images_from_folder(folder, limit=None):
     images = []
 
     files = os.listdir(folder)
     png_files = [f for f in files if f.endswith('.png')]
     png_files.sort(key=lambda x: int(x.split('_')[1].split('.')[0]))
-    for filename in png_files:
+    for filename in png_files[:limit]:
         img = Image.open(os.path.join(folder, filename)).convert('RGB')
         images.append(img)
 
@@ -411,6 +412,10 @@ def parse_args():
         help="Batch size (per device) for the training dataloader.",
     )
     parser.add_argument("--num_train_epochs", type=int, default=100)
+    parser.add_argument("--stableanimator_init_dir",
+                        help="Start a new run with unet.pth, pose_net.pth and face_encoder.pth from StableAnimator.")
+    parser.add_argument("--target_frame_pose", action="store_true",
+                        help="Use each target RGB frame's measured pose during training.")
     parser.add_argument(
         "--max_train_steps",
         type=int,
@@ -782,7 +787,46 @@ def parse_args():
         help="Whether to enable statue-specific handling in validation.",
     )
 
+    parser.add_argument("--branch_checkpoint", type=Path,
+                        help="Restore full training state from an external numbered checkpoint.")
+    parser.add_argument("--dec_limb_windows", type=str,
+                        help="Optional DEC motion windows for the 14-frame stride-4 continuation.")
+    parser.add_argument("--dec_texture_reference", action="store_true",
+                        help="Use clarity and pose to choose some DEC reference frames.")
+    parser.add_argument("--dec_repeat", type=int, default=5,
+                        help="DEC copies in the shuffled dataset. REC and VEC each use one copy.")
+    parser.add_argument("--dec_balance_off_skeleton", action="store_true",
+                        help="Raise the DEC off-skeleton weight while preserving the frame mean of the spatial weights.")
+    parser.add_argument("--mix_start_step", type=int,
+                        help="Global step at which the new DEC sampling schedule begins.")
+    parser.add_argument("--pose_scale", type=float, default=3.0,
+                        help="PoseNet residual scale passed to UNet during training (default 3.0 preserves historical runs).")
+    parser.add_argument("--train_noise_aug", type=float, default=0.04,
+                        help="Gaussian noise std added to reference image before VAE encode (default 0.04 preserves historical runs).")
+    parser.add_argument("--disable_ipi", action="store_true",
+                        help="Freeze and bypass IPI Adapter for a matched-budget PoseNet-only baseline (P1-3).")
     args = parser.parse_args()
+    if args.dec_repeat < 1:
+        parser.error("--dec_repeat must be positive.")
+    if args.branch_checkpoint:
+        checkpoint = args.branch_checkpoint
+        if (args.resume_from_checkpoint or args.finetune_mode or args.stableanimator_init_dir
+                or not checkpoint.is_dir() or not checkpoint.name.startswith("checkpoint-")
+                or not checkpoint.name[11:].isdigit()
+                or args.max_train_steps is None or args.max_train_steps <= int(checkpoint.name[11:])):
+            parser.error("--branch_checkpoint requires a numbered checkpoint, a larger total step count and no other initialization mode.")
+        args.branch_checkpoint = str(checkpoint.resolve())
+        args.resume_from_checkpoint = args.branch_checkpoint
+    if args.mix_start_step is not None and (
+        not args.branch_checkpoint or not 0 <= args.mix_start_step <= int(checkpoint.name[11:])
+    ):
+        parser.error("--mix_start_step requires a branch checkpoint at or after that step.")
+    if args.stableanimator_init_dir and (args.finetune_mode or args.resume_from_checkpoint):
+        parser.error("--stableanimator_init_dir requires a fresh run.")
+    if args.disable_ipi and args.branch_checkpoint:
+        parser.error("--disable_ipi cannot branch from an existing IPI checkpoint; start fresh with --stableanimator_init_dir or resume its own pose-only run.")
+    if args.pose_scale < 0 or args.train_noise_aug < 0:
+        parser.error("--pose_scale and --train_noise_aug must be nonnegative.")
     env_local_rank = int(os.environ.get("LOCAL_RANK", -1))
     if env_local_rank != -1 and env_local_rank != args.local_rank:
         args.local_rank = env_local_rank
@@ -966,7 +1010,22 @@ def main():
                 attn_procs[name] = unet.attn_processors[name]
     unet.set_attn_processor(attn_procs)
 
-    if args.finetune_mode is True and args.posenet_model_finetune_path is not None and args.face_encoder_finetune_path is not None and args.unet_model_finetune_path is not None:
+    if args.stableanimator_init_dir:
+        base = Path(args.stableanimator_init_dir)
+        for model, filename in ((pose_net, "pose_net.pth"), (face_encoder, "face_encoder.pth")):
+            model.load_state_dict(torch.load(base / filename, map_location="cpu"), strict=True)
+        state = torch.load(base / "unet.pth", map_location="cpu")
+        # The official backbone must match in full. Only this project's IPI additions may be absent.
+        expected = {k for k in unet.state_dict() if not k.startswith("ipi_adapter.")
+                    and not k.endswith((".ipi_temporal_gate", ".ipi_temporal_projection.weight"))}
+        if expected != state.keys():
+            missing = sorted(expected - state.keys())
+            extra = sorted(state.keys() - expected)
+            raise ValueError(f"Incompatible StableAnimator UNet: missing={missing[:10]}, extra={extra[:10]}")
+        unet.load_state_dict(state, strict=False)
+        del state
+        logger.info("Fresh step 0: loaded full StableAnimator UNet, PoseNet and FaceEncoder from %s; initialized legacy IPI.", base)
+    elif args.finetune_mode is True and args.posenet_model_finetune_path is not None and args.face_encoder_finetune_path is not None and args.unet_model_finetune_path is not None:
         print("Loading existing posenet weights, face_encoder weights and unet weights.")
         if args.posenet_model_finetune_path.endswith(".pth"):
             pose_net_state_dict = torch.load(args.posenet_model_finetune_path, map_location="cpu")
@@ -1084,7 +1143,7 @@ def main():
     
     # 1. 明确定义两套学习率
     base_lr = args.learning_rate               # 启动脚本传进来的 5e-6
-    adapter_lr = args.learning_rate * 20.0      # IPI 降温：从 10倍降到 2倍 (1e-5)
+    adapter_lr = args.learning_rate * 20.0
     
     # 2. 准备参数列表，采用 train.py 的逐参数 append 方式
     parameters_list = []
@@ -1102,20 +1161,28 @@ def main():
     # 3. 遍历 UNet 拆分参数，严格对齐 train.py 的 "attentions" 判断
     unet_attn_cnt = 0
     ipi_cnt = 0
+    attention_lr_group = None
+    ipi_lr_group = None
     for name, para in unet.named_parameters():
         is_ipi = "ipi_adapter" in name
         is_attn = "attentions" in name  # 完全对齐 train.py，不扩大到 attn2 和 cross_attention
 
-        if is_ipi:
+        if is_ipi and not args.disable_ipi:
             para.requires_grad = True
+            if ipi_cnt == 0:
+                ipi_lr_group = len(parameters_list)
             parameters_list.append({"params": para, "lr": adapter_lr})
             ipi_cnt += 1
-        elif is_attn:
+        elif is_attn and not is_ipi:
             para.requires_grad = True
+            if unet_attn_cnt == 0:
+                attention_lr_group = len(parameters_list)
             parameters_list.append({"params": para, "lr": base_lr})
             unet_attn_cnt += 1
         else:
             para.requires_grad = False
+    if ipi_lr_group is None:
+        ipi_lr_group = attention_lr_group
 
     # 🎯[神级确认：让代码打印出来给你看！]
     if accelerator.is_main_process:
@@ -1125,7 +1192,7 @@ def main():
         pose_total = sum(p.numel() for p in pose_net.parameters() if p.requires_grad) / 1e6
         face_total = sum(p.numel() for p in face_encoder.parameters() if p.requires_grad) / 1e6
         unet_attn_total = sum(p.numel() for n, p in unet.named_parameters() if p.requires_grad and "ipi_adapter" not in n) / 1e6
-        ipi_total = sum(p.numel() for n, p in unet.named_parameters() if "ipi_adapter" in n) / 1e6
+        ipi_total = sum(p.numel() for n, p in unet.named_parameters() if "ipi_adapter" in n and p.requires_grad) / 1e6
         
         print(f"-> [1. PoseNet]      训练参数: {pose_total:.2f} M | 学习率: {base_lr}")
         print(f"-> [2. FaceEncoder]  训练参数: {face_total:.2f} M | 学习率: {base_lr}")
@@ -1180,7 +1247,8 @@ def main():
         sample_frame_rate=4,
         app=face_model.app,
         handler_ante=face_model.handler_ante,
-        face_helper=face_model.face_helper
+        face_helper=face_model.face_helper,
+        target_frame_pose=args.target_frame_pose,
     )
     train_dataloader_1 = torch.utils.data.DataLoader(
         train_dataset_1,
@@ -1198,7 +1266,8 @@ def main():
         sample_frame_rate=4,
         app=face_model.app,
         handler_ante=face_model.handler_ante,
-        face_helper=face_model.face_helper
+        face_helper=face_model.face_helper,
+        target_frame_pose=args.target_frame_pose,
     )
     train_dataloader_2 = torch.utils.data.DataLoader(
         train_dataset_2,
@@ -1217,10 +1286,16 @@ def main():
         app=face_model.app,
         handler_ante=face_model.handler_ante,
         face_helper=face_model.face_helper,
-        
+        target_frame_pose=args.target_frame_pose,
     )
-    statue_repeat_factor = 5
-    train_dataset_3 = ConcatDataset([train_dataset_3] * statue_repeat_factor)
+    train_dataset_3.texture_reference = args.dec_texture_reference
+    if args.dec_limb_windows:
+        with open(args.dec_limb_windows, encoding="utf-8") as f:
+            window_index = json.load(f)
+        if (window_index["frames"], window_index["stride"]) != (train_dataset_3.n_sample_frames, train_dataset_3.sample_frame_rate):
+            raise ValueError("DEC window index does not match training frame count and stride.")
+        train_dataset_3.limb_windows = window_index["clips"]
+    train_dataset_3 = ConcatDataset([train_dataset_3] * args.dec_repeat)
     train_dataloader_3 = torch.utils.data.DataLoader(
         train_dataset_3,
         batch_size=args.per_gpu_batch_size,
@@ -1252,6 +1327,10 @@ def main():
 
     # 🚀 修复：计算总步数时，必须把雕像数据的放大倍数(3)算进去，否则学习率调度器会错乱！
 
+    total_dataloader_len = sum(len(dl) for dl in (train_dataloader_1, train_dataloader_2, train_dataloader_3))
+    if not total_dataloader_len:
+        raise ValueError("Training loaders have no batches after distributed preparation.")
+    num_update_steps_per_epoch = math.ceil(total_dataloader_len / args.gradient_accumulation_steps)
     if overrode_max_train_steps:
         args.max_train_steps = args.num_train_epochs * num_update_steps_per_epoch
     args.num_train_epochs = math.ceil(
@@ -1267,6 +1346,11 @@ def main():
     len_zeros = len(train_dataloader_1)
     len_ones = len(train_dataloader_2)
     len_twos = len(train_dataloader_3)  # 新增
+    if args.mix_start_step is not None:
+        if min(len_zeros, len_ones, len_twos) == 0:
+            raise ValueError("REC, VEC and DEC must each supply training batches.")
+        accelerator.print(f"Source batches per rank/epoch: REC={len_zeros}, VEC={len_ones}, "
+                          f"DEC={len_twos} ({len_twos / total_dataloader_len:.2%}), repeat={args.dec_repeat}")
 
     logger.info("***** Running training *****")
     logger.info(f"  Num examples = {len(train_dataset_1)+len(train_dataset_2)+ len(train_dataset_3)}")
@@ -1324,7 +1408,7 @@ def main():
             path = os.path.basename(args.resume_from_checkpoint)
         else:
             dirs = os.listdir(args.output_dir)
-            dirs = [d for d in dirs if d.startswith("checkpoint")] 
+            dirs = [d for d in dirs if d.startswith("checkpoint-") and d[11:].isdigit()]
             dirs = sorted(dirs, key=lambda x: int(x.split("-")[1])) 
             path = dirs[-1] if len(dirs) > 0 else None 
 
@@ -1334,37 +1418,60 @@ def main():
             )
             args.resume_from_checkpoint = None 
         else:
+            load_dir = Path(args.branch_checkpoint or os.path.join(args.output_dir, path))
+            mode_file = load_dir / "training_mode.json"
+            if mode_file.is_file():
+                saved_mode = json.loads(mode_file.read_text(encoding="utf-8"))
+                if bool(saved_mode.get("disable_ipi", False)) != bool(args.disable_ipi):
+                    raise ValueError(
+                        f"Checkpoint mode mismatch in {load_dir}: saved disable_ipi={saved_mode.get('disable_ipi')}, "
+                        f"current --disable_ipi={args.disable_ipi}. Cannot load mismatched optimizer param groups."
+                    )
+            elif args.disable_ipi:
+                raise ValueError(
+                    f"Checkpoint {load_dir} has no training_mode.json (legacy IPI run) and cannot be resumed with --disable_ipi. "
+                    "Start a matched PoseNet-only baseline fresh from --stableanimator_init_dir."
+                )
             accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(os.path.join(args.output_dir, path))
+            accelerator.load_state(str(load_dir))
             
             # ====================================================================
             # 🚀 强行夺回学习率控制权：无视旧 checkpoint 记忆，强制使用新 LR
             # ====================================================================
-            if accelerator.is_main_process:
-                print(f"⚠️ [强制覆盖] 正在粉碎旧状态，强行将 LR 设为: {args.learning_rate}")
-            
-            # 1. 强行修改 Optimizer（优化器）里记录的学习率
-            for param_group in optimizer.param_groups:
-                param_group['lr'] = args.learning_rate
-                if 'initial_lr' in param_group:
-                    param_group['initial_lr'] = args.learning_rate
-
-            # 2. 强行修改 Scheduler（调度器）的基准学习率，防止它下一步又变回去
-            if hasattr(lr_scheduler, 'base_lrs'):
-                lr_scheduler.base_lrs = [args.learning_rate for _ in lr_scheduler.base_lrs]
+            if args.branch_checkpoint:
+                lr_checks = [(attention_lr_group, base_lr)]
+                if not args.disable_ipi:
+                    lr_checks.append((ipi_lr_group, adapter_lr))
+                for index, expected in lr_checks:
+                    rate = optimizer.param_groups[index]["lr"]
+                    scheduled = lr_scheduler.get_last_lr()[index]
+                    if not all(math.isclose(value, expected, rel_tol=1e-5) for value in (rate, scheduled)):
+                        raise ValueError(f"Unexpected resumed LR for group {index}: optimizer={rate}, scheduler={scheduled}, expected={expected}")
+                accelerator.print(f"Restored {args.branch_checkpoint} | attention LR={base_lr:g}, IPI LR={0.0 if args.disable_ipi else adapter_lr:g}")
+            else:
+                for param_group in optimizer.param_groups:
+                    param_group['lr'] = args.learning_rate
+                    if 'initial_lr' in param_group:
+                        param_group['initial_lr'] = args.learning_rate
+                if hasattr(lr_scheduler, 'base_lrs'):
+                    lr_scheduler.base_lrs = [args.learning_rate for _ in lr_scheduler.base_lrs]
             # ====================================================================
 
             global_step = int(path.split("-")[1]) 
-            resume_global_step = global_step * args.gradient_accumulation_steps
-            first_epoch = global_step // num_update_steps_per_epoch
+            schedule_step = global_step - (args.mix_start_step or 0)
+            resume_global_step = schedule_step * args.gradient_accumulation_steps
+            first_epoch = schedule_step // num_update_steps_per_epoch
             resume_step = resume_global_step % (
                 num_update_steps_per_epoch * args.gradient_accumulation_steps)
 
+    texture_dec_samples = texture_refs_used = 0
+    source_batches = [0, 0, 0]
     progress_bar = tqdm(range(global_step, args.max_train_steps),
                         disable=not accelerator.is_local_main_process)
     progress_bar.set_description("Steps")
 
-    for epoch in range(first_epoch, args.num_train_epochs):
+    epoch = first_epoch
+    while global_step < args.max_train_steps:
         pose_net.train() 
         face_encoder.eval()
         unet.train()
@@ -1372,8 +1479,6 @@ def main():
         iter1 = iter(train_dataloader_1)
         iter2 = iter(train_dataloader_2)
         iter3 = iter(train_dataloader_3)  
-        # 🚀 强行提高雕像采样权重 (5倍)，防止被真人数据淹没
-        statue_repeat = 5
         list_0_1_2 = [0] * len_zeros + [1] * len_ones + [2] * len_twos
         # 必须使用固定种子的 Generator 洗牌，保证 3 张显卡拿到的顺序一模一样，杜绝死锁！
         g = torch.Generator()
@@ -1403,10 +1508,18 @@ def main():
                     batch = next(iter3)
 
             if args.resume_from_checkpoint and epoch == first_epoch and step < resume_step:
-                if step % args.gradient_accumulation_steps == 0:
+                if not args.branch_checkpoint and step % args.gradient_accumulation_steps == 0:
                     progress_bar.update(1)
                 continue
 
+            if args.mix_start_step is not None and accelerator.is_main_process:
+                source_batches[current_idx] += 1
+            if args.dec_texture_reference and current_idx == 2 and accelerator.is_main_process:
+                used = batch["texture_reference_used"]
+                texture_dec_samples += used.numel()
+                texture_refs_used += int(used.sum().item())
+                if texture_dec_samples % 100 == 0:
+                    logger.info("Texture refs selected (rank 0, cumulative DEC): %d/%d", texture_refs_used, texture_dec_samples)
             with accelerator.accumulate(pose_net, face_encoder, unet):
                 with accelerator.autocast():
                     pixel_values = batch["pixel_values"].to(weight_dtype).to(
@@ -1465,8 +1578,8 @@ def main():
 
                         print("!"*40 + "\n")
 
-                    # 🚀 【修复2：打破SVD的惰性】条件图像噪声增强提高到0.04
-                    train_noise_aug = 0.04 
+                    # 🚀 【修复2：打破SVD的惰性】条件图像噪声增强（默认 0.04 保持历史一致，可通过 --train_noise_aug 显式调整）
+                    train_noise_aug = args.train_noise_aug
                     conditional_pixel_values = conditional_pixel_values + train_noise_aug * \
                         randn_tensor(conditional_pixel_values.shape, generator=generator, device=conditional_pixel_values.device, dtype=conditional_pixel_values.dtype)
                     conditional_latents = tensor_to_vae_latent(conditional_pixel_values, vae, scale=False)
@@ -1606,8 +1719,9 @@ def main():
                         inp_noisy_latents, timesteps, encoder_hidden_states,
                         added_time_ids=added_time_ids,
                         pose_latents=pose_latents,
-                        dwpose_raw=dwpose_raw,           
-                        clip_image_embeds=clip_image_embeds,  
+                        dwpose_raw=None if args.disable_ipi else dwpose_raw,
+                        clip_image_embeds=None if args.disable_ipi else clip_image_embeds,
+                        pose_scale=args.pose_scale,
                         ).sample
                     
                     
@@ -1642,6 +1756,10 @@ def main():
                         
                         # 🚀 [魏总专属修复] 平衡前景背景，允许雕像产生形变/运动
                         region_weight = fg_mask * 1.5 + (1 - fg_mask) * 0.5
+                        if current_idx == 2 and args.dec_balance_off_skeleton:
+                            old_mean = region_weight.mean(dim=(-2, -1), keepdim=True)
+                            region_weight = 1.0 + 0.5 * fg_mask
+                            region_weight = region_weight * (old_mean / region_weight.mean(dim=(-2, -1), keepdim=True))
                     else:
                         face_weight = 1 + tgt_face_masks
                         region_weight = 1.0
@@ -1706,18 +1824,22 @@ def main():
                 train_loss = 0.0
                 
                 if accelerator.is_main_process and (global_step % 100 == 0):
+                    if args.mix_start_step is not None:
+                        logger.info("Trained microbatches on rank 0 since launch: REC=%d VEC=%d DEC=%d (%.2f%% DEC)",
+                                    *source_batches, 100 * source_batches[2] / sum(source_batches))
                     s_avg = statue_loss_accum / max(1, statue_loss_count)
                     d_avg = dance_loss_accum / max(1, dance_loss_count)
                     print(f"\n[STATS] Step {global_step} | 雕像 Loss: {s_avg:.6f} | 跳舞 Loss: {d_avg:.6f}")
                     statue_loss_accum, statue_loss_count = 0.0, 0
                     dance_loss_accum, dance_loss_count = 0.0, 0
                 
-                if global_step % args.checkpointing_steps == 0 and accelerator.is_main_process:
+                if global_step % args.checkpointing_steps == 0:
+                    save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                     
                     if args.checkpoints_total_limit is not None and accelerator.is_main_process:
                         checkpoints = os.listdir(args.output_dir)  
                         checkpoints = [    
-                            d for d in checkpoints if d.startswith("checkpoint")]
+                            d for d in checkpoints if d.startswith("checkpoint-") and d[11:].isdigit()]
                         checkpoints = sorted(   
                             checkpoints, key=lambda x: int(x.split("-")[1]))
 
@@ -1737,9 +1859,9 @@ def main():
                                     args.output_dir, removing_checkpoint)
                                 shutil.rmtree(removing_checkpoint)
 
-                    save_path = os.path.join(
-                        args.output_dir, f"checkpoint-{global_step}")
+                    accelerator.wait_for_everyone()
                     accelerator.save_state(save_path)
+                if global_step % args.checkpointing_steps == 0 and accelerator.is_main_process:
                     
                     unwrap_unet = accelerator.unwrap_model(unet)
                     unwrap_pose_net = accelerator.unwrap_model(pose_net)
@@ -1763,6 +1885,14 @@ def main():
                     unwrap_face_encoder_state_dict = unwrap_face_encoder.state_dict()
                     torch.save(unwrap_face_encoder_state_dict, os.path.join(save_path, f"face_encoder-{global_step}.pth"))
                     torch.save(unwrap_face_encoder_state_dict, os.path.join(save_path, "face_encoder-last.pth"))
+                    (Path(save_path) / "training_mode.json").write_text(
+                        json.dumps({
+                            "disable_ipi": bool(args.disable_ipi),
+                            "pose_scale": float(args.pose_scale),
+                            "train_noise_aug": float(args.train_noise_aug),
+                        }, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
                     logger.info(f"Saved state to {save_path}")   
             
                 if accelerator.is_main_process:
@@ -1799,6 +1929,9 @@ def main():
                             num_frames=args.num_frames,
                             pose_data_path=args.pose_data_path,
                             is_statue=args.is_statue,
+                            frame_limit=args.num_frames if (args.stableanimator_init_dir or args.branch_checkpoint) else None,
+                            disable_ipi=args.disable_ipi,
+                            pose_scale=args.pose_scale,
                         )
 
                         if args.use_ema:
@@ -1815,19 +1948,19 @@ def main():
             current_lrs = lr_scheduler.get_last_lr()
             logs = {
                 "loss": f"{loss.detach().item():.4f}", 
-                "lr_base": f"{current_lrs[0]:.2e}",  # Group 0 (UNet)
-                "lr_ipi": f"{current_lrs[1]:.2e}"    # Group 1 (IPI)
+                "lr_base": f"{current_lrs[attention_lr_group]:.2e}",
+                "lr_ipi": f"{current_lrs[ipi_lr_group]:.2e}",
             }
             progress_bar.set_postfix(**logs)
 
             if global_step >= args.max_train_steps:
                 break
+        epoch += 1
             
+    save_path = os.path.join(args.output_dir, "checkpoint-last")
+    accelerator.wait_for_everyone()
+    accelerator.save_state(save_path)
     if accelerator.is_main_process:
-        save_path = os.path.join(
-            args.output_dir, f"checkpoint-last")
-        os.makedirs(save_path, exist_ok=True)
-        accelerator.save_state(save_path)
         unwrap_unet = accelerator.unwrap_model(unet)
         unwrap_pose_net = accelerator.unwrap_model(pose_net)
         unwrap_face_encoder = accelerator.unwrap_model(face_encoder)
@@ -1848,6 +1981,14 @@ def main():
         
         unwrap_face_encoder_state_dict = unwrap_face_encoder.state_dict()
         torch.save(unwrap_face_encoder_state_dict, os.path.join(save_path, "face_encoder-last.pth"))
+        (Path(save_path) / "training_mode.json").write_text(
+            json.dumps({
+                "disable_ipi": bool(args.disable_ipi),
+                "pose_scale": float(args.pose_scale),
+                "train_noise_aug": float(args.train_noise_aug),
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
         logger.info(f"Saved state to {save_path}")   
 
 
@@ -1898,6 +2039,9 @@ def log_validation(
         pose_data_path=None,  # 🚀 接收骨架文件
         num_validation_cases=1,
         is_statue=False,      # 🚀 新增雕像标记控制
+        frame_limit=None,
+        disable_ipi=False,
+        pose_scale=3.0,
 ):
     logger.info("Running validation... ")
     validation_unet = accelerator.unwrap_model(unet)
@@ -1919,7 +2063,7 @@ def log_validation(
     pipeline = pipeline.to(accelerator.device)  
     
     if validation_image_folder is not None and os.path.exists(validation_image_folder):
-        validation_images = load_images_from_folder(validation_image_folder)
+        validation_images = load_images_from_folder(validation_image_folder, frame_limit)
     else:
         validation_images = []
 
@@ -1933,11 +2077,12 @@ def log_validation(
         
     # 🚀 核心对齐：明确数据来源
     # 1. 从 validation_image_folder 读取【驱动真人视频原图】(用于 CLIP 提取动作意图)
-    driving_rgb_frames = load_images_from_folder(validation_image_folder)
+    driving_rgb_frames = load_images_from_folder(validation_image_folder, frame_limit)
+    native_sizes = [img.size for img in driving_rgb_frames]
     driving_rgb_frames = [img.resize((width, height)) for img in driving_rgb_frames]
         
     # 2. 从 validation_control_folder 读取【标准骨架图序列】(用于给模型打骨架)
-    validation_control_images = load_images_from_folder(validation_control_folder)
+    validation_control_images = load_images_from_folder(validation_control_folder, frame_limit)
     validation_control_images = [img.resize((width, height)) for img in validation_control_images]
 
     # -------------------------------------------------------
@@ -1947,7 +2092,21 @@ def log_validation(
     num_frames_val = len(validation_control_images)
     # 1. 准备 dwpose raw 数据
     # === 替换 train_ipi_diaosunoshijian.py 约 731 行的代码 ===
-    if pose_data_path and os.path.exists(pose_data_path):
+    if frame_limit is not None:
+        from animation.dataset.animation_dataset_ipi import (
+            draw_bodypose_local, load_target_frame_pose, normalize_pose as normalize_dataset_pose,
+        )
+        if num_frames_val != frame_limit or len(native_sizes) != frame_limit:
+            raise ValueError(f"Validation requires {frame_limit} paired RGB and pose frames.")
+        count = len(list(Path(validation_image_folder).glob("*.png")))
+        points = load_target_frame_pose(pose_data_path, list(range(frame_limit)), count, native_sizes)
+        subset = np.arange(18).reshape(1, 18)
+        validation_control_images = [
+            Image.fromarray(draw_bodypose_local(np.zeros((height, width, 3), np.uint8), frame, subset))
+            for frame in points
+        ]
+        dwpose_raw_np = normalize_dataset_pose(points, width, height)
+    elif pose_data_path and os.path.exists(pose_data_path):
         full_pose_data = np.load(pose_data_path)
         dwpose_raw_np = full_pose_data[:num_frames_val]
         
@@ -2040,8 +2199,10 @@ def log_validation(
                 validation_image_id_ante_embedding=validation_image_id_ante_embedding,
                 # 👇 下面是关键的动态参数：
                 is_statue=is_statue,  
-                dwpose_raw=dwpose_raw_tensor,
-                clip_image_embeds=clip_image_embeds,
+                pose_scale=pose_scale,
+                ipi_scale=1.0 if frame_limit is not None else None,
+                dwpose_raw=None if disable_ipi else dwpose_raw_tensor,
+                clip_image_embeds=None if disable_ipi else clip_image_embeds,
             ).frames[0]
             
             # 🧨 极度危险：验证结束，立刻还原 FaceEncoder 的 forward 方法，救活 Rank 0！

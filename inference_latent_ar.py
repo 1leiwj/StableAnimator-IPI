@@ -77,6 +77,81 @@ def read_pose_array(path, coordinate_space):
     pose[~visible] = -1
     return pose
 
+
+def pose_render_mode(args):
+    # Manifests written before this option used PNGs or the old retarget renderer.
+    mode = getattr(args, "pose_render_mode", "legacy")
+    if mode == "auto":
+        if args.ipi_temporal_v2 and args.pose_data_path and Path(args.pose_data_path).is_file():
+            return "training"
+        return "legacy"
+    if mode not in ("legacy", "training"):
+        raise ValueError(f"Unknown PoseNet render mode: {mode}")
+    return mode
+
+
+def training_pose_images(points, width, height, coordinate_space):
+    from animation.dataset.animation_dataset_ipi import draw_bodypose_local
+
+    if coordinate_space == "model":
+        # An individual -1 can also be a valid image border in model coordinates.
+        visible = ~(points == -1).all(axis=-1)
+        points = points.copy()
+        points[visible] = (points[visible] + 1) * 0.5
+    subset = np.arange(18).reshape(1, 18)
+    images = []
+    for frame in points:
+        canvas = np.zeros((height, width, 3), dtype=np.uint8)
+        images.append(Image.fromarray(draw_bodypose_local(canvas, frame, subset)))
+    return images
+
+
+def prepare_pose_inputs(args, reference, use_ipi, mode):
+    native_pngs = mode == "legacy" and not args.retarget_pose
+    points = None
+    if use_ipi or not native_pngs:
+        if not args.pose_data_path:
+            raise ValueError("Rendering or conditioning from keypoints requires --pose_data_path.")
+        points = read_pose_array(args.pose_data_path, args.pose_coordinate_space)
+    control_indices = None
+    if native_pngs:
+        control_indices, control_paths = ordered_frame_files(args.validation_control_folder)
+        count = len(control_paths)
+        if points is not None and len(points) != count:
+            raise ValueError(f"Pose array has {len(points)} frames, but the control sequence has {count}.")
+    else:
+        count = len(points)
+
+    selected = slice(args.frame_start, count if args.frame_end is None else args.frame_end)
+    if not 0 <= selected.start < selected.stop <= count:
+        raise ValueError(f"Frame range [{selected.start}, {selected.stop}) is outside the {count}-frame input.")
+    driving_paths = None
+    if use_ipi:
+        indices, paths = ordered_frame_files(args.driving_video_folder)
+        if len(paths) != count or (control_indices is not None and indices != control_indices):
+            raise ValueError("Driving PNGs and pose inputs must have the same frame count and ordering.")
+        driving_paths = paths[selected]
+
+    if args.retarget_pose:
+        from DWPose.retarget import detect_reference_pose, retarget_pose
+
+        if args.pose_coordinate_space != "normalized":
+            raise ValueError("Retargeting requires normalized keypoints.")
+        points = retarget_pose(points, detect_reference_pose(reference), args.width, args.height,
+                               args.pose_root_motion_scale, ankle_height=args.match_ankle_height)
+    # Both the PoseNet drawing and the IPI tensor use this exact window and geometry.
+    pose_input = points[selected] if points is not None else None
+    if native_pngs:
+        images = read_frames(control_paths[selected], args.width, args.height)
+    elif mode == "training":
+        images = training_pose_images(pose_input, args.width, args.height, args.pose_coordinate_space)
+    else:
+        from DWPose.retarget import render_body_poses
+
+        images = render_body_poses(pose_input, args.width, args.height)
+    return images, pose_input, driving_paths, count
+
+
 def save_frames_as_png(frames, output_path):
     # 将帧转换为PIL Image格式（若输入是numpy数组则转换，否则直接使用）
     pil_frames = [Image.fromarray(frame) if isinstance(frame, np.ndarray) else frame for frame in frames]
@@ -317,6 +392,17 @@ def parse_args():
     parser.add_argument("--no_ipi", action="store_true", default=False)
     parser.add_argument("--is_statue", action="store_true", default=False)
     parser.add_argument("--pose_coordinate_space", choices=("normalized", "model"), default="normalized")
+    parser.add_argument(
+        "--driving_clip_preprocess",
+        choices=("rgb", "legacy_dec_train", "rgb_gray_blur3"),
+        default="rgb",
+        help="Driving RGB preprocessing before CLIP encoding: rgb (default), "
+             "legacy_dec_train (exact replay of historical DEC training: 512x512 -> CLIP normalize -> double grayscale -> 3x3 blur), "
+             "or rgb_gray_blur3 (PIL grayscale + 3x3 blur before CLIP normalize).",
+    )
+    parser.add_argument("--pose_render_mode", choices=("auto", "training", "legacy"), default="auto",
+                        help="PoseNet controls: auto uses the training renderer for IPI v2 with dense poses; "
+                             "legacy uses native PNGs or the historical retarget renderer.")
     parser.add_argument("--frame_start", type=int, default=0, help="First frame offset after whole-clip retargeting, inclusive.")
     parser.add_argument("--frame_end", type=int, help="Last frame offset after whole-clip retargeting, exclusive.")
     parser.add_argument("--independent_noise", action="store_true", help="Sample noise per frame rather than repeating the first tile.")
@@ -344,8 +430,13 @@ def parse_args():
         args.max_guidance_scale = args.guidance_scale
     if args.ipi_scale is None:
         args.ipi_scale = 1.0 if args.ipi_temporal_v2 else 6.0
-    if not args.validation_image or (not args.retarget_pose and not args.validation_control_folder):
-        parser.error("A reference image and either --retarget_pose or --validation_control_folder are required.")
+    if not args.validation_image:
+        parser.error("A reference image is required.")
+    args.pose_render_mode = pose_render_mode(args)
+    if args.pose_render_mode == "training" and not args.pose_data_path:
+        parser.error("--pose_render_mode training requires --pose_data_path.")
+    if args.pose_render_mode == "legacy" and not args.retarget_pose and not args.validation_control_folder:
+        parser.error("Native PNG controls require --validation_control_folder.")
     if args.retarget_pose and (not args.pose_data_path or args.pose_coordinate_space != "normalized"):
         parser.error("--retarget_pose requires normalized --pose_data_path coordinates.")
     if min(args.width, args.height) <= 0 or args.width % 8 or args.height % 8:
@@ -380,12 +471,15 @@ def run_inference(args, pipeline_probe=None):
         raise ValueError("IPI_JOINT_MODE must be auto, on or off.")
     if joint_mode == "on" and (args.no_ipi or not args.ipi_temporal_v2):
         raise ValueError("IPI_JOINT_MODE=on requires IPI v2 with NO_IPI=0.")
-    has_ipi_inputs = any((args.driving_video_folder, args.ipi_model_name_or_path, args.pose_data_path and not args.retarget_pose))
+    mode = pose_render_mode(args)
+    has_ipi_inputs = any((args.driving_video_folder, args.ipi_model_name_or_path,
+                          args.pose_data_path and not args.retarget_pose and mode == "legacy"))
     use_ipi = not args.no_ipi and (has_ipi_inputs or args.retarget_pose or args.ipi_temporal_v2)
     if use_ipi and not all((args.driving_video_folder, args.ipi_model_name_or_path, args.pose_data_path)):
         raise ValueError("IPI requires a driving RGB folder, a pose array and Adapter weights. Use --no_ipi for PoseNet only.")
     ipi_mode = ("v2" if args.ipi_temporal_v2 else "legacy") if use_ipi else "off"
     print(f"IPI mode: {ipi_mode}, PoseNet scale: {args.pose_scale}, IPI scale: {args.ipi_scale}, steps: {args.num_inference_steps}", flush=True)
+    print(f"PoseNet renderer: {mode}, retarget: {args.retarget_pose}", flush=True)
 
     for path in (args.unet_model_name_or_path, args.posenet_model_name_or_path, args.face_encoder_model_name_or_path,
                  args.ipi_model_name_or_path if use_ipi else None):
@@ -399,45 +493,18 @@ def run_inference(args, pipeline_probe=None):
     validation_image_path = args.validation_image
     with Image.open(validation_image_path) as image:
         validation_image = image.convert("RGB")
-    retargeted_pose = None
-    source_pose = read_pose_array(args.pose_data_path, args.pose_coordinate_space) if use_ipi or args.retarget_pose else None
-    control_indices = None
-    if args.retarget_pose:
-        full_frame_count = len(source_pose)
-    else:
-        control_indices, control_paths = ordered_frame_files(args.validation_control_folder)
-        full_frame_count = len(control_paths)
-    if source_pose is not None and len(source_pose) != full_frame_count:
-        raise ValueError(f"Pose array has {len(source_pose)} frames, but the control sequence has {full_frame_count}.")
-    if use_ipi:
-        driving_indices, driving_paths = ordered_frame_files(args.driving_video_folder)
-        if len(driving_paths) != full_frame_count or (control_indices is not None and driving_indices != control_indices):
-            raise ValueError("Driving PNGs and pose inputs must have the same frame count and ordering.")
-    frame_end = full_frame_count if args.frame_end is None else args.frame_end
-    if not args.frame_start < frame_end <= full_frame_count:
-        raise ValueError(f"Frame range [{args.frame_start}, {frame_end}) is outside the {full_frame_count}-frame input.")
-    selected = slice(args.frame_start, frame_end)
+    validation_control_images, pose_input, driving_paths, full_frame_count = prepare_pose_inputs(
+        args, validation_image, use_ipi, mode)
+    num_frames = len(validation_control_images)
+    frame_end = args.frame_start + num_frames
     png_out_file.mkdir(parents=True, exist_ok=False)
     if args.retarget_pose:
-        from DWPose.retarget import detect_reference_pose, render_body_poses, retarget_pose
-
-        reference_pose = detect_reference_pose(validation_image)
-        retargeted_pose = retarget_pose(source_pose, reference_pose, args.width, args.height,
-                                        args.pose_root_motion_scale, ankle_height=args.match_ankle_height)[selected]
-        validation_control_images = render_body_poses(retargeted_pose, args.width, args.height)
-        np.save(output_dir / "retargeted_poses_dense133.npy", retargeted_pose)
+        np.save(output_dir / "retargeted_poses_dense133.npy", pose_input)
         print(f"Retargeted {full_frame_count} poses; using frames [{args.frame_start}, {frame_end}).", flush=True)
-    else:
-        validation_control_images = read_frames(control_paths[selected], args.width, args.height)
-
-    num_frames = len(validation_control_images)
-    if source_pose is not None:
-        pose_input = retargeted_pose if retargeted_pose is not None else source_pose[selected]
-        for label, points in (("source", source_pose[selected]), ("PoseNet input" if args.retarget_pose else "IPI input", pose_input)):
-            if label != "source" and not args.retarget_pose:
-                continue
-            missing = (points[:, [10, 13]] == -1).any(axis=-1).sum(axis=0)
-            print(f"{label} missing ankle frames (right/left): {missing.tolist()} out of {num_frames}", flush=True)
+    if pose_input is not None:
+        ankles = pose_input[:, [10, 13]] == -1
+        missing = ankles.all(axis=-1) if args.pose_coordinate_space == "model" else ankles.any(axis=-1)
+        print(f"Missing ankle frames (right/left): {missing.sum(axis=0).tolist()} out of {num_frames}", flush=True)
 
     seed = args.seed
     seed_everything(seed)
@@ -616,13 +683,34 @@ def run_inference(args, pipeline_probe=None):
             visible = (model_pose != -1).all(axis=-1)
             model_pose[visible] = model_pose[visible] * 2 - 1
         dwpose_raw_tensor = torch.from_numpy(model_pose).reshape(1, num_frames, 266).to(device="cuda", dtype=torch.float16)
+        clip_preprocess = getattr(args, "driving_clip_preprocess", "rgb")
+        if clip_preprocess not in ("rgb", "legacy_dec_train", "rgb_gray_blur3"):
+            raise ValueError(f"Unknown driving_clip_preprocess: {clip_preprocess}")
         with torch.no_grad():
             embeddings = []
-            driving_paths = driving_paths[selected]
             for index in range(0, num_frames, args.clip_batch_size):
-                frames = read_frames(driving_paths[index:index + args.clip_batch_size], args.width, args.height)
-                pixels = feature_extractor(images=frames, return_tensors="pt").pixel_values
-                pixels = pixels.to(device="cuda", dtype=torch.float16)
+                if clip_preprocess == "legacy_dec_train":
+                    import torchvision.transforms as T
+                    frames = read_frames(driving_paths[index:index + args.clip_batch_size], 512, 512)
+                    pixels = feature_extractor(images=frames, return_tensors="pt").pixel_values
+                    pixels = pixels.to(device="cuda", dtype=torch.float16)
+                    gray_transform = T.Grayscale(num_output_channels=3)
+                    pixels = gray_transform(pixels)
+                    blur_transform = T.GaussianBlur(kernel_size=(3, 3), sigma=(1.0, 1.0))
+                    pixels = blur_transform(gray_transform(pixels))
+                elif clip_preprocess == "rgb_gray_blur3":
+                    from PIL import ImageFilter
+                    frames = read_frames(driving_paths[index:index + args.clip_batch_size], args.width, args.height)
+                    frames = [
+                        im.convert("L").convert("RGB").filter(ImageFilter.GaussianBlur(radius=1.0))
+                        for im in frames
+                    ]
+                    pixels = feature_extractor(images=frames, return_tensors="pt").pixel_values
+                    pixels = pixels.to(device="cuda", dtype=torch.float16)
+                else:
+                    frames = read_frames(driving_paths[index:index + args.clip_batch_size], args.width, args.height)
+                    pixels = feature_extractor(images=frames, return_tensors="pt").pixel_values
+                    pixels = pixels.to(device="cuda", dtype=torch.float16)
                 embeddings.append(image_encoder(pixels).image_embeds)
             clip_image_embeds = torch.cat(embeddings, dim=0).unsqueeze(0)
 
@@ -678,6 +766,8 @@ def run_inference(args, pipeline_probe=None):
         "ipi_gate_tanh": {name: param.float().tanh().item() for name, param in unet.named_parameters()
                           if ipi_mode == "v2" and name.endswith("ipi_temporal_gate")},
     }
+    if hasattr(args, "pose_render_mode"):
+        manifest["pose_render_mode"] = mode
     (output_dir / "inference_settings.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
